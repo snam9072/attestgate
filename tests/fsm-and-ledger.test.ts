@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { AuditFsm, BudgetExceededError, IllegalTransitionError } from "../src/core/fsm";
-import { AuditLedger, verifyLedgerChain } from "../src/core/ledger";
+import { AuditLedger, verifyLedgerChain, verifyRowsAgainstLedger } from "../src/core/ledger";
 
 describe("AuditFsm deterministic transitions & budgets", () => {
   it("enforces the legal 7-stage happy path to DONE", () => {
@@ -60,5 +60,25 @@ describe("AuditLedger SHA-256 hash chain (AC-9)", () => {
     assert.equal(res.valid, false);
     assert.equal(res.tamperedIndex, 1);
     assert.notEqual(res.expectedHash, res.actualHash);
+  });
+
+  it("detects tampered verdict rows against the S6_POLICY_GATE payloadHash", () => {
+    const ledger = new AuditLedger();
+    const originalRows = [
+      { id: "Q1", verdict: "PASS", reasonCode: "VERIFIED_GROUNDED_CONTROL" },
+      { id: "Q5", verdict: "BLOCK_CVE", reasonCode: "LIVE_OSV_CVE_CONFLICT" },
+    ];
+    ledger.append({ state: "S1_INTAKE_SANITIZE", actor: "S1_SANITIZE", summary: "ok", payload: { total: 2 } });
+    ledger.append({ state: "S6_POLICY_GATE", actor: "S6_POLICY_GATE", summary: "locked", payload: originalRows });
+    ledger.append({ state: "S7_LEDGER_SEAL", actor: "S7_LEDGER_SEAL", summary: "done", payload: { rowCount: 2 } });
+
+    const snap = ledger.snapshot();
+    assert.equal(verifyRowsAgainstLedger(snap, originalRows).valid, true);
+
+    const forgedRows = originalRows.map((r) => ({ ...r, verdict: "PASS" }));
+    const forgedCheck = verifyRowsAgainstLedger(snap, forgedRows);
+    assert.equal(forgedCheck.valid, false);
+    assert.equal(forgedCheck.tamperedIndex, 1);
+    assert.notEqual(forgedCheck.expectedHash, forgedCheck.actualHash);
   });
 });

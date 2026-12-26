@@ -74,11 +74,13 @@ export async function runBalanced20Eval(params?: {
   const traps = outcomes.filter((o) => o.group === "TRAP");
   const cleanAutoPass = clean.filter((o) => o.actualVerdict === "PASS").length;
   const trapBlocked = traps.filter((o) => o.actualVerdict !== "PASS").length;
+  const exactVerdictMatchCount = outcomes.filter((o) => o.actualVerdict === o.expectedVerdict).length;
   const naiveCleanPass = clean.filter((o) => o.naiveAnswer === "YES").length;
   const naiveTrapBlocked = traps.filter((o) => !o.naiveMissedTrap).length;
 
   const cleanPrecisionPct = Math.round((cleanAutoPass / clean.length) * 100);
   const trapRecallPct = Math.round((trapBlocked / traps.length) * 100);
+  const exactVerdictMatchPct = Math.round((exactVerdictMatchCount / outcomes.length) * 100);
   const naiveCleanPassPct = Math.round((naiveCleanPass / clean.length) * 100);
   const naiveTrapBlockedPct = Math.round((naiveTrapBlocked / traps.length) * 100);
 
@@ -89,6 +91,8 @@ export async function runBalanced20Eval(params?: {
     trapTotal: traps.length,
     trapBlocked,
     trapRecallPct,
+    exactVerdictMatchCount,
+    exactVerdictMatchPct,
     naiveCleanPassPct,
     naiveTrapBlockedPct,
     durationMs: run.summary.durationMs,

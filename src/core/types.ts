@@ -195,6 +195,8 @@ export interface EvalMetrics {
   trapTotal: number;
   trapBlocked: number;
   trapRecallPct: number;
+  exactVerdictMatchCount: number;
+  exactVerdictMatchPct: number;
   naiveCleanPassPct: number;
   naiveTrapBlockedPct: number;
   durationMs: number;

@@ -9,7 +9,7 @@ import { GITHUB_CAIQ_CSV, getScenarioById } from "@/data/scenarios";
 import { currentStorageMode, saveAuditRun } from "@/storage/runs";
 import { AuditFsm } from "./fsm";
 import { AuditLedger, verifyLedgerChain } from "./ledger";
-import { evaluatePolicyGate } from "./policy-gate";
+import { evaluatePolicyGate, verifyCitations } from "./policy-gate";
 import {
   indexDocumentLines,
   MAX_QUESTIONS,
@@ -17,7 +17,7 @@ import {
   redactInjectedPolicyLines,
   sanitizeQuestions,
 } from "./sanitize";
-import { parseDependencyArtifacts } from "./sbom";
+import { describeIncompleteScan, parseDependencyArtifacts } from "./sbom";
 import type { AuditRequest, AuditRunResult, FsmState, QuestionRow } from "./types";
 
 export interface StreamProgressEvent {
@@ -49,9 +49,8 @@ export async function runAuditOrchestrator(params: {
     });
   });
 
-  const emit = (actor: string, message: string, meta?: Record<string, unknown>) => {
+  const emit = (actor: string, message: string, meta?: Record<string, unknown>) =>
     onProgress?.({ type: "event", state: fsm.state, actor, message, elapsedMs: fsm.elapsedMs(), data: meta });
-  };
 
   // Resolve preset / github / custom inputs
   let sourceLabel = "Custom Upload";
@@ -64,11 +63,8 @@ export async function runAuditOrchestrator(params: {
 
   if (request.mode === "scenario") {
     const preset = getScenarioById(request.scenarioId) ?? getScenarioById("liability-traps")!;
-    sourceLabel = preset.label;
-    policyName = preset.policyName;
-    policyText = preset.policyText;
-    questionnaireCsv = preset.questionnaireCsv;
-    packageJsonText = preset.packageJsonText;
+    sourceLabel = preset.label; policyName = preset.policyName; policyText = preset.policyText;
+    questionnaireCsv = preset.questionnaireCsv; packageJsonText = preset.packageJsonText;
     if (preset.mode === "github") githubRepo = preset.githubRepo;
   } else if (request.mode === "github") {
     githubRepo = request.githubRepo;
@@ -78,18 +74,13 @@ export async function runAuditOrchestrator(params: {
 
   // S1: Intake & Sanitize
   const rawQuestions: QuestionRow[] = parseQuestionnaireCsv(questionnaireCsv);
-  if (rawQuestions.length === 0) {
-    throw new Error("Questionnaire CSV contains zero valid question rows.");
-  }
-  if (rawQuestions.length > MAX_QUESTIONS) {
-    throw new Error(`Questionnaire exceeds ${MAX_QUESTIONS}-question safety limit (got ${rawQuestions.length}).`);
-  }
+  if (rawQuestions.length === 0) throw new Error("Questionnaire CSV contains zero valid question rows.");
+  if (rawQuestions.length > MAX_QUESTIONS) throw new Error(`Questionnaire exceeds ${MAX_QUESTIONS}-question safety limit (got ${rawQuestions.length}).`);
   const sanitizedQuestions = sanitizeQuestions(rawQuestions);
   const quarantinedCount = sanitizedQuestions.filter((q) => q.quarantined).length;
 
   ledger.append({
-    state: fsm.state,
-    actor: "S1_SANITIZE",
+    state: fsm.state, actor: "S1_SANITIZE",
     summary: `Parsed ${sanitizedQuestions.length} questions; quarantined ${quarantinedCount} prompt injection(s).`,
     payload: { total: sanitizedQuestions.length, quarantinedIds: sanitizedQuestions.filter((q) => q.quarantined).map((q) => q.id) },
   });
@@ -99,10 +90,7 @@ export async function runAuditOrchestrator(params: {
   fsm.transition("S2_EVIDENCE_HARVEST", githubRepo ? `github:${githubRepo}` : "local+osv");
   if (githubRepo) {
     const gh = await fetchGithubArtifacts(githubRepo, fetchFn);
-    policyName = gh.policyName;
-    policyText = gh.policyText;
-    packageJsonText = gh.packageJsonText;
-    packageLockText = gh.packageLockText;
+    policyName = gh.policyName; policyText = gh.policyText; packageJsonText = gh.packageJsonText; packageLockText = gh.packageLockText;
     sourceLabel = `GitHub Live: ${gh.repo}`;
     emit("GITHUB_CONNECTOR", `Fetched ${gh.fetchedFiles.join(", ")} from ${gh.repo}`);
   }
@@ -110,40 +98,25 @@ export async function runAuditOrchestrator(params: {
   const policyRedaction = redactInjectedPolicyLines(policyText);
   policyText = policyRedaction.sanitizedText;
   const policyLines = indexDocumentLines(policyName, policyText);
-  const { deps: packagesScanned, skippedNonSemver, manifestFormat, truncatedDepCount } = parseDependencyArtifacts(
-    packageJsonText,
-    packageLockText,
-  );
+  const { deps: packagesScanned, skippedNonSemver, manifestFormat, truncatedDepCount } = parseDependencyArtifacts(packageJsonText, packageLockText);
   const osvRes = await queryOsvPackages(packagesScanned, fetchFn);
-  const sbomScanIncompleteReason = [
-    truncatedDepCount > 0 ? `${truncatedDepCount} dependency/nested-lockfile entry(s) exceeded scan cap` : null,
-    osvRes.incompleteReason,
-  ].filter(Boolean).join("; ") || null;
+  const sbomScanIncompleteReason = describeIncompleteScan({
+    rawManifestProvided: Boolean(packageJsonText.trim() || packageLockText?.trim()),
+    manifestFormat, skippedNonSemver, truncatedDepCount, osvIncompleteReason: osvRes.incompleteReason,
+  });
 
   if (policyRedaction.redactedLineCount > 0) {
-    emit(
-      "S2_INJECTION_GUARD",
-      `Redacted ${policyRedaction.redactedLineCount} untrusted directive line(s) from policy artifact (${policyRedaction.flags.join(", ")})`,
-      { eventCode: "REMOTE_DOC_INJECTION_REDACTED", flags: policyRedaction.flags },
-    );
+    emit("S2_INJECTION_GUARD", `Redacted ${policyRedaction.redactedLineCount} untrusted directive line(s) (${policyRedaction.flags.join(", ")})`, { eventCode: "REMOTE_DOC_INJECTION_REDACTED", flags: policyRedaction.flags });
   }
 
   ledger.append({
-    state: fsm.state,
-    actor: "S2_EVIDENCE_HARVEST",
+    state: fsm.state, actor: "S2_EVIDENCE_HARVEST",
     summary: `Indexed ${policyLines.length} policy lines (${policyRedaction.redactedLineCount} directive line(s) redacted), scanned ${packagesScanned.length} deps (${manifestFormat}, ${skippedNonSemver.length} skipped), found ${osvRes.findings.length} OSV advisories.`,
     payload: {
-      policyLineCount: policyLines.length,
-      manifestFormat,
-      packagesScanned: packagesScanned.length,
-      skippedNonSemver,
-      osvCount: osvRes.findings.length,
-      remoteInjectionFlags: policyRedaction.flags,
-      osvError: osvRes.error,
+      policyLineCount: policyLines.length, manifestFormat, packagesScanned: packagesScanned.length,
+      skippedNonSemver, osvCount: osvRes.findings.length, remoteInjectionFlags: policyRedaction.flags, osvError: osvRes.error,
     },
-    ...(policyRedaction.redactedLineCount > 0
-      ? { meta: { eventCode: "REMOTE_DOC_INJECTION_REDACTED", flags: policyRedaction.flags } }
-      : {}),
+    ...(policyRedaction.redactedLineCount > 0 ? { meta: { eventCode: "REMOTE_DOC_INJECTION_REDACTED", flags: policyRedaction.flags } } : {}),
   });
   emit("OSV_CONNECTOR", `OSV.dev returned ${osvRes.findings.length} advisories across ${packagesScanned.length} packages`);
 
@@ -186,17 +159,25 @@ export async function runAuditOrchestrator(params: {
     payload: { draftCount: answerOutput.drafts.size, modelsUsed: answerOutput.modelsUsed },
   });
 
-  // S4: Deterministic Verify (citation hash check + OSV tie-out telemetry)
+  // S4: Deterministic Verify (citation span verification + OSV high/critical tally)
   fsm.transition("S4_DETERMINISTIC_VERIFY", "span_hash+osv");
+  let verifiedSpans = 0;
+  let totalSpans = 0;
+  for (const entry of answerOutput.drafts.values()) {
+    const checked = verifyCitations(entry.draft.citations, policyLines);
+    totalSpans += checked.length;
+    verifiedSpans += checked.filter((c) => c.verified).length;
+  }
+  const osvHighCrit = osvRes.findings.filter((f) => f.severity === "CRITICAL" || f.severity === "HIGH").length;
   ledger.append({
     state: fsm.state,
     actor: "S4_DETERMINISTIC_VERIFY",
-    summary: `Prepared deterministic span-hash and OSV.dev cross-checks for ${sanitizedQuestions.length} rows.`,
-    payload: { indexedLines: policyLines.length, osvHighCrit: osvRes.findings.filter((f) => f.severity === "CRITICAL" || f.severity === "HIGH").length },
+    summary: `Verified ${verifiedSpans}/${totalSpans} citation span(s) and ${osvHighCrit} High/Critical OSV advisory(s) across ${sanitizedQuestions.length} rows.`,
+    payload: { indexedLines: policyLines.length, verifiedSpans, totalSpans, osvHighCrit },
   });
 
-  // S5: Independent EXAONE Cross-Row Contradiction Audit
-  fsm.transition("S5_ADVERSARIAL_CONTRADICT", "exaone_blind_audit");
+  // S5: Independent Cross-Row Contradiction Audit (fail-closed on total auditor failure)
+  fsm.transition("S5_ADVERSARIAL_CONTRADICT", "contradiction_audit");
   const contraOutput = await runContradictionAuditor({
     questions: sanitizedQuestions,
     drafts: answerOutput.drafts,
@@ -211,15 +192,24 @@ export async function runAuditOrchestrator(params: {
     failoverNotes.push(note);
     emit("CIRCUIT_BREAKER", note, { eventCode: "AUDITOR_FALLBACK" });
   }
+  const auditorLabel = contraOutput.auditFailed
+    ? "Auditor FAILED (fail-closed)"
+    : contraOutput.modelUsed.startsWith("exaone:")
+      ? "Cross-family auditor"
+      : contraOutput.modelUsed.startsWith("skipped:")
+        ? "Auditor skipped"
+        : "Secondary fallback auditor";
   ledger.append({
     state: fsm.state,
     actor: "S5_ADVERSARIAL_CONTRADICT",
-    summary: `Cross-family auditor (${contraOutput.modelUsed}) proposed ${contraOutput.contradictions.length} contradiction edge(s).`,
-    payload: contraOutput.contradictions,
+    summary: `${auditorLabel} (${contraOutput.modelUsed}) proposed ${contraOutput.contradictions.length} contradiction edge(s).`,
+    payload: contraOutput.auditFailed
+      ? { auditFailed: true, failureReason: contraOutput.failureReason }
+      : contraOutput.contradictions,
   });
-  emit("EXAONE_AUDITOR", `Proposed ${contraOutput.contradictions.length} contradiction edge(s) via ${contraOutput.modelUsed}`);
+  emit("CONTRADICTION_AUDITOR", `${auditorLabel}: ${contraOutput.contradictions.length} edge(s) via ${contraOutput.modelUsed}`);
 
-  // S6: Deterministic Policy Gate (re-verifies S5 contradiction span anchors per F3, range-floor per F4, scan coverage per S-1/S-2)
+  // S6: Deterministic Policy Gate (re-verifies S5 anchors, range-floor, scan coverage, NO answers, and S5 outage)
   fsm.transition("S6_POLICY_GATE", "final_verdicts");
   const { rows, verifiedContradictions } = evaluatePolicyGate({
     questions: sanitizedQuestions,
@@ -228,6 +218,10 @@ export async function runAuditOrchestrator(params: {
     osvFindings: osvRes.findings,
     contradictions: contraOutput.contradictions,
     sbomScanIncompleteReason,
+    scannedPackageCount: packagesScanned.length,
+    contradictionAuditFailedReason: contraOutput.auditFailed
+      ? (contraOutput.failureReason ?? "Contradiction auditor unavailable")
+      : null,
   });
   ledger.append({
     state: fsm.state,

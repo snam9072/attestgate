@@ -127,7 +127,7 @@ export default function PrivateUploadPanel({
         <div>
           <strong style={{ fontSize: "0.94rem" }}>Private B2B vendor upload (no public repo required)</strong>
           <div className="muted" style={{ fontSize: "0.8rem" }}>
-            Upload vendor-submitted policy (.md/.txt), SIG/CAIQ (.csv), and CycloneDX / SPDX SBOM or package-lock.json directly.
+            Upload vendor-submitted policy (.md/.txt), SIG/CAIQ (.csv), and CycloneDX / SPDX SBOM or package-lock.json directly. Demo note: uploaded text is sent to external LLM APIs (Google Gemini / EXAONE); use synthetic or non-confidential files here.
           </div>
         </div>
         <button

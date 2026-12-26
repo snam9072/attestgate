@@ -98,7 +98,7 @@ async function rawExaone(
       max_tokens: 4096,
       temperature: 0.1,
     }),
-    signal: AbortSignal.timeout(16_000),
+    signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) return { status: res.status, text: null };
   const j = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
@@ -237,31 +237,38 @@ export async function callExaoneIndependent<T>(params: {
     }
   }
 
-  // Secondary independent model fallback (gemini-3.1-flash-lite, distinct from primary gemini-flash-lite-latest)
+  // Secondary fallback across configured Gemini models before failing closed
+  const fallbackErrors: string[] = [];
   if (keys.geminiKey) {
-    const auditorFallback = GEMINI_PRIMARY_MODELS[1];
-    try {
-      const res = await rawGemini(auditorFallback, params.prompt, keys.geminiKey, fetchFn);
-      if (res.text) {
-        const valid = parseWithSchema(res.text, params.schema);
-        if (valid) {
-          return {
-            data: valid,
-            modelUsed: `gemini:${auditorFallback}`,
-            failoverTriggered: true,
-            failoverReason: `${exaoneNote ?? "EXAONE unavailable"}; routed auditor to ${auditorFallback}`,
-          };
+    for (const auditorFallback of [GEMINI_PRIMARY_MODELS[1], GEMINI_PRIMARY_MODELS[0]]) {
+      try {
+        const res = await rawGemini(auditorFallback, params.prompt, keys.geminiKey, fetchFn);
+        if (res.text) {
+          const valid = parseWithSchema(res.text, params.schema);
+          if (valid) {
+            return {
+              data: valid,
+              modelUsed: `gemini:${auditorFallback}`,
+              failoverTriggered: true,
+              failoverReason: `${exaoneNote ?? "EXAONE unavailable"}; routed auditor to ${auditorFallback}`,
+            };
+          }
+          fallbackErrors.push(`${auditorFallback} invalid JSON`);
+        } else {
+          fallbackErrors.push(`${auditorFallback} HTTP ${res.status}`);
         }
+      } catch (err) {
+        fallbackErrors.push(`${auditorFallback} ${scrubKey(err instanceof Error ? err.message : "error", keys)}`);
       }
-    } catch (err) {
-      return {
-        data: null,
-        modelUsed: "none",
-        failoverTriggered: true,
-        error: scrubKey(err instanceof Error ? err.message : "Auditor error", keys),
-      };
     }
   }
 
-  return { data: null, modelUsed: "none", failoverTriggered: false, error: exaoneNote ?? "No auditor model available" };
+  const combinedErr = [exaoneNote, ...fallbackErrors].filter(Boolean).join("; ") || "No auditor model available";
+  return {
+    data: null,
+    modelUsed: "none",
+    failoverTriggered: true,
+    failoverReason: combinedErr,
+    error: combinedErr,
+  };
 }

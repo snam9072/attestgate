@@ -19,6 +19,8 @@ export interface ContradictionAuditOutput {
   modelUsed: string;
   failoverTriggered: boolean;
   failoverReason?: string;
+  auditFailed?: boolean;
+  failureReason?: string;
 }
 
 export async function runContradictionAuditor(params: {
@@ -94,10 +96,14 @@ export async function runContradictionAuditor(params: {
     unique.push(edge);
   }
 
+  const auditFailed = res.data === null;
   return {
     contradictions: unique,
     modelUsed: res.modelUsed,
     failoverTriggered: res.failoverTriggered,
     failoverReason: res.failoverReason,
+    ...(auditFailed
+      ? { auditFailed: true, failureReason: res.error ?? res.failoverReason ?? "Contradiction auditor models unavailable" }
+      : {}),
   };
 }

@@ -31,17 +31,23 @@ function parseCvssNumeric(sevList?: Array<{ type?: string; score?: string }>): n
     const score = item.score?.trim() ?? "";
     const num = Number(score);
     if (!Number.isNaN(num) && num >= 0 && num <= 10) return num;
-    // shortcut: fallback CVSS vector heuristic when numeric score is omitted; upgrade to full cvss calculator if needed
-    if (score.startsWith("CVSS:3")) {
-      const highImpact = /C:H|I:H|A:H/.test(score);
-      const netLow = /AV:N/.test(score) && /AC:L/.test(score) && /PR:N/.test(score);
-      if (netLow && /C:H.*I:H.*A:H/.test(score)) return 9.8;
-      if (netLow && highImpact) return 7.5;
-      if (highImpact) return 6.5;
-      return 5.3;
-    }
   }
   return null;
+}
+
+function inferVectorSeverity(sevList?: Array<{ type?: string; score?: string }>): OsvFinding["severity"] {
+  if (!Array.isArray(sevList)) return "UNKNOWN";
+  for (const item of sevList) {
+    const score = item.score?.trim() ?? "";
+    if (!score.startsWith("CVSS:3")) continue;
+    const highImpact = /C:H|I:H|A:H/.test(score);
+    const netLow = /AV:N/.test(score) && /AC:L/.test(score) && /PR:N/.test(score);
+    if (netLow && /C:H.*I:H.*A:H/.test(score)) return "CRITICAL";
+    if (netLow && highImpact) return "HIGH";
+    if (highImpact) return "MODERATE";
+    return "LOW";
+  }
+  return "UNKNOWN";
 }
 
 export async function queryOsvPackages(
@@ -110,6 +116,9 @@ export async function queryOsvPackages(
       let severity = normalizeSeverity(detail?.database_specific?.severity);
       if (severity === "UNKNOWN" && cvssScore !== null) {
         severity = cvssScore >= 9 ? "CRITICAL" : cvssScore >= 7 ? "HIGH" : cvssScore >= 4 ? "MODERATE" : "LOW";
+      }
+      if (severity === "UNKNOWN") {
+        severity = inferVectorSeverity(detail?.severity);
       }
       for (const dep of linkedDeps) {
         findings.push({

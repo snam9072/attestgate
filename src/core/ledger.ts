@@ -110,3 +110,28 @@ export function verifyLedgerChain(events: LedgerEvent[]): LedgerVerification {
     actualHash: null,
   };
 }
+
+export function verifyRowsAgainstLedger(
+  events: LedgerEvent[],
+  rows: Array<{ id: string; verdict: string; reasonCode: string }>,
+): LedgerVerification {
+  const chainCheck = verifyLedgerChain(events);
+  if (!chainCheck.valid) return chainCheck;
+  const s6 = events.find((e) => e.state === "S6_POLICY_GATE" && e.actor === "S6_POLICY_GATE");
+  if (!s6) {
+    return { valid: false, checkedCount: events.length, tamperedIndex: events.length - 1, expectedHash: "S6_POLICY_GATE_EVENT", actualHash: null };
+  }
+  const actualHash = sha256(
+    canonicalize(rows.map((r) => ({ id: r.id, verdict: r.verdict, reasonCode: r.reasonCode }))),
+  );
+  if (actualHash !== s6.payloadHash) {
+    return {
+      valid: false,
+      checkedCount: events.length,
+      tamperedIndex: s6.index,
+      expectedHash: s6.payloadHash,
+      actualHash,
+    };
+  }
+  return chainCheck;
+}

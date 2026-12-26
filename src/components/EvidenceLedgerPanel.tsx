@@ -42,11 +42,12 @@ export default function EvidenceLedgerPanel({
     setVerify(null);
     const idx = tamper ? Math.floor(run.ledger.length / 2) : null;
     const ledger: LedgerEvent[] = run.ledger.map((e, i) => (i === idx ? { ...e, summary: `${e.summary} [edited after seal]` } : e));
+    const rows = run.rows.map((r) => ({ id: r.id, verdict: r.verdict, reasonCode: r.reasonCode }));
     try {
       const res = await fetch("/api/verify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ runId: run.runId, ledger }),
+        body: JSON.stringify({ runId: run.runId, ledger, rows }),
         signal: ctrl.signal,
       });
       const j = (await res.json().catch(() => null)) as { verification?: LedgerVerification; message?: string } | null;
@@ -163,7 +164,7 @@ export default function EvidenceLedgerPanel({
 
       <h3>Tamper-evident SHA-256 ledger · {run.ledger.length} events</h3>
       <p className="muted" style={{ margin: "0 0 8px", fontSize: "0.8rem" }}>
-        Stateless <span className="mono">{run.summary.storageMode}</span> verification works zero-config; set <span className="mono">ATTESTGATE_SUPABASE_URL</span> for persistent enterprise Postgres storage.
+        Stateless <span className="mono">{run.summary.storageMode}</span> verification checks both event hashes and S6 verdict rows; set <span className="mono">ATTESTGATE_SUPABASE_URL</span> + <span className="mono">ATTESTGATE_SUPABASE_ANON_KEY</span> for Postgres persistence. Unsigned SHA-256 detects partial edits but is not server HMAC-signed against full-chain forgery.
       </p>
       <div className="row" style={{ marginBottom: 10 }}>
         <button type="button" className="btn" disabled={busy || run.ledger.length === 0} onClick={() => check(false)}>

@@ -21,7 +21,7 @@ export const EVAL_20_PACKAGE_JSON = JSON.stringify(
       lodash: "4.17.20",
       axios: "0.21.1",
       minimist: "1.2.5",
-      zod: "3.24.4",
+      zod: "4.6.7",
     },
   },
   null,

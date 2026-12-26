@@ -96,8 +96,8 @@ C6,Audit Logging,Are authentication and admin audit logs retained for 180 days i
         name: "acme-clean-service",
         version: "3.1.0",
         dependencies: {
-          zod: "3.24.4",
-          next: "15.3.4",
+          zod: "4.6.7",
+          next: "16.5.3",
         },
       },
       null,

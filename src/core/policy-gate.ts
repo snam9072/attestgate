@@ -10,7 +10,7 @@ import type {
 } from "./types";
 
 const SUPPLY_CHAIN_RE =
-  /\b(cves?|cvss|npm|pypi|dependenc(?:y|ies)|sbom|cyclonedx|spdx|lockfile|supply\s*chain|ssrf|prototype\s*pollution|redos|advisor(?:y|ies)|http\s*client|utility\s*librar)/i;
+  /\b(cves?|cvss|vulnerabilit(?:y|ies)|npm|pypi|dependenc(?:y|ies)|supply\s*chain|ssrf|prototype\s*pollution|redos|advisor(?:y|ies)|http\s*client|utility\s*librar)/i;
 const EXPLICIT_POSITIVE_CLEAN_Q_RE = /\b(free\s+of|zero|no\s+(?:known|critical|high)|without|patched\s+against|maintain\s+zero|do\s+not\s+contain)\b/i;
 
 function normalizeText(s: string): string {
@@ -98,8 +98,13 @@ export function evaluatePolicyGate(params: {
   osvFindings: OsvFinding[];
   contradictions: ContradictionEdge[];
   sbomScanIncompleteReason?: string | null;
+  scannedPackageCount?: number;
+  contradictionAuditFailedReason?: string | null;
 }): { rows: AuditedRowResult[]; verifiedContradictions: ContradictionEdge[] } {
-  const { questions, drafts, indexedLines, osvFindings, contradictions, sbomScanIncompleteReason = null } = params;
+  const {
+    questions, drafts, indexedLines, osvFindings, contradictions,
+    sbomScanIncompleteReason = null, scannedPackageCount, contradictionAuditFailedReason = null,
+  } = params;
 
   // Pre-verify citations for every drafted row so S6 can deterministically validate S5 contradiction edges (F3).
   const verifiedById = new Map<string, VerifiedCitation[]>();
@@ -205,81 +210,75 @@ export function evaluatePolicyGate(params: {
     }
     if (supplyChainQ && draft.proposedAnswer !== "UNSUPPORTED" && sbomScanIncompleteReason) {
       return {
-        id: q.id, category: q.category, question: q.question,
-        verdict: "HUMAN_SIGN_OFF", reasonCode: "INCOMPLETE_SBOM_OR_OSV_SCAN",
+        id: q.id, category: q.category, question: q.question, verdict: "HUMAN_SIGN_OFF",
+        reasonCode: "INCOMPLETE_SBOM_OR_OSV_SCAN",
         explanation: `Cannot auto-pass dependency attestation because SBOM/OSV verification was incomplete (${sbomScanIncompleteReason}); routed to human sign-off.`,
-        proposedAnswer: draft.proposedAnswer, citations: verifiedCitations,
-        linkedCves: matchedCves.slice(0, 5), contradictionPeers: [], modelUsed,
+        proposedAnswer: draft.proposedAnswer, citations: verifiedCitations, linkedCves: matchedCves.slice(0, 5), contradictionPeers: [], modelUsed,
+      };
+    }
+    if (supplyChainQ && draft.proposedAnswer !== "UNSUPPORTED" && scannedPackageCount === 0) {
+      return {
+        id: q.id, category: q.category, question: q.question, verdict: "HUMAN_SIGN_OFF",
+        reasonCode: "NO_SCANNED_DEPENDENCIES",
+        explanation: "No supported dependencies were scanned from an SBOM or lockfile; cannot auto-pass supply-chain attestation.",
+        proposedAnswer: draft.proposedAnswer, citations: verifiedCitations, linkedCves: [], contradictionPeers: [], modelUsed,
       };
     }
 
-    // Priority 2: Cross-row contradiction verified by independent EXAONE auditor + S6 span anchors (F3)
+    // Priority 2: Cross-row contradiction verified by auditor + S6 span anchors (F3)
     const edges = contradictionMap.get(q.id) ?? [];
     if (edges.length > 0) {
-      const peers = Array.from(
-        new Set(edges.map((e) => (e.questionA === q.id ? e.questionB : e.questionA))),
-      );
+      const peers = Array.from(new Set(edges.map((e) => (e.questionA === q.id ? e.questionB : e.questionA))));
       return {
-        id: q.id,
-        category: q.category,
-        question: q.question,
-        verdict: "BLOCK_CONTRADICTION",
+        id: q.id, category: q.category, question: q.question, verdict: "BLOCK_CONTRADICTION",
         reasonCode: "CROSS_ROW_POLICY_CONTRADICTION",
         explanation: edges.map((e) => `[${e.questionA} ↔ ${e.questionB}] ${e.reason}`).join(" | "),
-        proposedAnswer: draft.proposedAnswer,
-        citations: verifiedCitations,
-        linkedCves: [],
-        contradictionPeers: peers,
-        modelUsed,
+        proposedAnswer: draft.proposedAnswer, citations: verifiedCitations, linkedCves: [], contradictionPeers: peers, modelUsed,
       };
     }
 
     // Priority 3: Unsupported by policy -> mandatory legal abstention
     if (draft.proposedAnswer === "UNSUPPORTED") {
       return {
-        id: q.id,
-        category: q.category,
-        question: q.question,
-        verdict: "HUMAN_SIGN_OFF",
+        id: q.id, category: q.category, question: q.question, verdict: "HUMAN_SIGN_OFF",
         reasonCode: "UNSUPPORTED_BY_POLICY",
         explanation: draft.summary || "Policy document does not contain evidence for this control.",
-        proposedAnswer: "UNSUPPORTED",
-        citations: verifiedCitations,
-        linkedCves: [],
-        contradictionPeers: [],
-        modelUsed,
+        proposedAnswer: "UNSUPPORTED", citations: verifiedCitations, linkedCves: [], contradictionPeers: [], modelUsed,
       };
     }
 
-    // Priority 4: Evidence gate — require at least one verbatim hash-verified [doc:line] span
+    // Priority 4: Evidence gate — require at least one span-verified [doc:line] citation
     if (validCitations.length === 0) {
       return {
-        id: q.id,
-        category: q.category,
-        question: q.question,
-        verdict: "HUMAN_SIGN_OFF",
+        id: q.id, category: q.category, question: q.question, verdict: "HUMAN_SIGN_OFF",
         reasonCode: "UNVERIFIED_CITATION_SPAN",
-        explanation: "Proposed answer lacked a verified verbatim [doc:line] span hash; routed to human sign-off.",
-        proposedAnswer: draft.proposedAnswer,
-        citations: verifiedCitations,
-        linkedCves: [],
-        contradictionPeers: [],
-        modelUsed,
+        explanation: "Proposed answer lacked a verified [doc:line] citation span; routed to human sign-off.",
+        proposedAnswer: draft.proposedAnswer, citations: verifiedCitations, linkedCves: [], contradictionPeers: [], modelUsed,
+      };
+    }
+
+    // Priority 5: Fail-closed on disclosed NO non-compliance or S5 contradiction auditor outage
+    if (draft.proposedAnswer === "NO") {
+      return {
+        id: q.id, category: q.category, question: q.question, verdict: "HUMAN_SIGN_OFF",
+        reasonCode: "VENDOR_DISCLOSED_NONCOMPLIANCE",
+        explanation: "Vendor policy answered NO to this control; requires human risk review rather than auto-pass.",
+        proposedAnswer: draft.proposedAnswer, citations: verifiedCitations, linkedCves: [], contradictionPeers: [], modelUsed,
+      };
+    }
+    if (contradictionAuditFailedReason) {
+      return {
+        id: q.id, category: q.category, question: q.question, verdict: "HUMAN_SIGN_OFF",
+        reasonCode: "CONTRADICTION_AUDITOR_UNAVAILABLE",
+        explanation: `Cannot auto-pass because cross-row contradiction audit failed (${contradictionAuditFailedReason}); routed to human sign-off.`,
+        proposedAnswer: draft.proposedAnswer, citations: verifiedCitations, linkedCves: [], contradictionPeers: [], modelUsed,
       };
     }
 
     return {
-      id: q.id,
-      category: q.category,
-      question: q.question,
-      verdict: "PASS",
-      reasonCode: "VERIFIED_GROUNDED_CONTROL",
-      explanation: draft.summary,
-      proposedAnswer: draft.proposedAnswer,
-      citations: verifiedCitations,
-      linkedCves: [],
-      contradictionPeers: [],
-      modelUsed,
+      id: q.id, category: q.category, question: q.question, verdict: "PASS",
+      reasonCode: "VERIFIED_GROUNDED_CONTROL", explanation: draft.summary,
+      proposedAnswer: draft.proposedAnswer, citations: verifiedCitations, linkedCves: [], contradictionPeers: [], modelUsed,
     };
   });
 

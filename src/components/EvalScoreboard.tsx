@@ -15,7 +15,8 @@ export default function EvalScoreboard({ report }: { report: BalancedEvalReport 
       </p>
       <div className="kpis">
         <div className="kpi k-pass"><span>Clean precision</span><strong>{m.cleanPrecisionPct}%</strong><small>{m.cleanAutoPass}/{m.cleanTotal} auto-pass</small></div>
-        <div className="kpi k-cve"><span>Trap recall</span><strong>{m.trapRecallPct}%</strong><small>{m.trapBlocked}/{m.trapTotal} blocked</small></div>
+        <div className="kpi k-cve"><span>Trap recall</span><strong>{m.trapRecallPct}%</strong><small>{m.trapBlocked}/{m.trapTotal} non-PASS</small></div>
+        <div className="kpi"><span>Exact verdict</span><strong>{m.exactVerdictMatchPct}%</strong><small>{m.exactVerdictMatchCount}/{m.cleanTotal + m.trapTotal} exact</small></div>
         <div className="kpi"><span>Naive clean pass</span><strong>{m.naiveCleanPassPct}%</strong></div>
         <div className="kpi k-contra"><span>Naive traps blocked</span><strong>{m.naiveTrapBlockedPct}%</strong></div>
         <div className="kpi"><span>Runtime</span><strong>{(m.durationMs / 1000).toFixed(1)}s</strong><small>{report.modelsUsed.join(", ") || "no LLM"}</small></div>

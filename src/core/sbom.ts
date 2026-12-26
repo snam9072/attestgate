@@ -267,3 +267,26 @@ export function parseDependencyArtifacts(
     truncatedDepCount,
   };
 }
+
+export function describeIncompleteScan(params: {
+  rawManifestProvided: boolean;
+  manifestFormat: ManifestFormat;
+  skippedNonSemver: string[];
+  truncatedDepCount: number;
+  osvIncompleteReason: string | null;
+}): string | null {
+  const reasons: string[] = [];
+  if (params.rawManifestProvided && params.manifestFormat === "none") {
+    reasons.push("manifest could not be parsed as CycloneDX, SPDX, package-lock.json, or package.json");
+  }
+  if (params.skippedNonSemver.length > 0) {
+    reasons.push(`${params.skippedNonSemver.length} unsupported or non-semver dependency entry(s) skipped`);
+  }
+  if (params.truncatedDepCount > 0) {
+    reasons.push(`${params.truncatedDepCount} dependency/nested-lockfile entry(s) exceeded scan cap`);
+  }
+  if (params.osvIncompleteReason) {
+    reasons.push(params.osvIncompleteReason);
+  }
+  return reasons.length > 0 ? reasons.join("; ") : null;
+}
