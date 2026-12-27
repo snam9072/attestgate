@@ -132,12 +132,12 @@ describe("Private B2B SBOM & Lockfile parser (CycloneDX, SPDX, package-lock)", (
     assert.equal(byId.N5.verdict, "HUMAN_SIGN_OFF");
     assert.equal(byId.N5.reasonCode, "UNVERIFIED_CITATION_SPAN");
 
-    // S-1 nested lockfile skip propagation with package.json + package-lock.json
+    // S-5 nested lockfile transitive dependency is scanned instead of silently dropped
     const nestedRes = parseDependencyArtifacts(
       JSON.stringify({ dependencies: { tar: "^6.1.0" } }),
       JSON.stringify({ packages: { "node_modules/tar": { version: "6.1.0" }, "node_modules/tar/node_modules/minipass": { version: "3.1.3" } } }),
     );
-    assert.equal(nestedRes.truncatedDepCount, 1);
+    assert.deepEqual(nestedRes.deps.map((d) => `${d.name}@${d.version}`), ["tar@6.1.0", "minipass@3.1.3"]);
 
     // S-1/S-2: incomplete scan fails closed to HUMAN_SIGN_OFF on both YES and NO
     const rInc = evaluatePolicyGate({ questions: [q[1], q[2]], drafts, indexedLines: lines, osvFindings: [], contradictions: [], sbomScanIncompleteReason: "OSV batch returned HTTP 503" });
@@ -147,7 +147,7 @@ describe("Private B2B SBOM & Lockfile parser (CycloneDX, SPDX, package-lock)", (
     assert.equal(rInc.rows[1].reasonCode, "INCOMPLETE_SBOM_OR_OSV_SCAN");
   });
 
-  it("parses SPDX 2.3 JSON packages via externalRefs purl and versionInfo fallback", () => {
+  it("parses SPDX 2.3 JSON packages via externalRefs purl and flags purl-less entries as skipped (S-2)", () => {
     const spdx = JSON.stringify({
       spdxVersion: "SPDX-2.3",
       packages: [
@@ -157,20 +157,21 @@ describe("Private B2B SBOM & Lockfile parser (CycloneDX, SPDX, package-lock)", (
           externalRefs: [{ referenceType: "purl", referenceLocator: "pkg:npm/tar@6.1.0" }],
         },
         {
-          name: "zod",
-          versionInfo: "3.24.4",
+          name: "log4j-core",
+          versionInfo: "2.14.1",
         },
       ],
     });
     const res = parseDependencyArtifacts(spdx);
     assert.equal(res.manifestFormat, "spdx");
-    assert.equal(res.deps.length, 2);
+    assert.equal(res.deps.length, 1);
     assert.equal(res.deps[0].name, "tar");
     assert.equal(res.deps[0].versionBasis, "exact");
-    assert.equal(res.deps[1].name, "zod");
+    assert.equal(res.skippedNonSemver.length, 1);
+    assert.match(res.skippedNonSemver[0], /missing purl/);
   });
 
-  it("parses standalone npm package-lock.json without nested node_modules duplicates", () => {
+  it("parses standalone npm package-lock.json including nested transitive node_modules entries (S-5)", () => {
     const lock = JSON.stringify({
       name: "private-app",
       lockfileVersion: 3,
@@ -178,14 +179,14 @@ describe("Private B2B SBOM & Lockfile parser (CycloneDX, SPDX, package-lock)", (
         "": { version: "1.0.0" },
         "node_modules/tar": { version: "6.1.0" },
         "node_modules/tar/node_modules/minipass": { version: "3.1.3" },
-        "node_modules/zod": { version: "3.24.4" },
+        "node_modules/zod": { version: "4.6.7" },
       },
     });
     const res = parseDependencyArtifacts(lock);
     assert.equal(res.manifestFormat, "package-lock");
     assert.deepEqual(
       res.deps.map((d) => `${d.name}@${d.version}:${d.versionBasis}`),
-      ["tar@6.1.0:exact", "zod@3.24.4:exact"],
+      ["tar@6.1.0:exact", "minipass@3.1.3:exact", "zod@4.6.7:exact"],
     );
   });
 

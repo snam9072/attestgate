@@ -1,3 +1,4 @@
+import { extractLockEntries } from "./sbom-lock";
 import type { PackageDep } from "./types";
 
 export type ManifestFormat = "cyclonedx" | "spdx" | "package-lock" | "package-json" | "none";
@@ -11,6 +12,7 @@ export interface ParsedManifestDeps {
 
 const MAX_PARSED_DEPS = 50;
 const MAX_SKIPPED_RECORDED = 25;
+const MAX_COMPONENT_DEPTH = 16;
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const NON_REGISTRY_SPEC_RE = /^(?:\*|latest|next|canary|file:|link:|workspace:|git\+|git:|https?:|github:|npm:|portal:|patch:)/i;
 
@@ -83,32 +85,55 @@ function addComponentDep(
     }
     return;
   }
-  if (typeof name === "string" && typeof version === "string" && SEMVER_RE.test(version.trim())) {
-    const fullName = typeof group === "string" && group.trim() ? `${group.trim()}/${name.trim()}` : name.trim();
-    pushUnique(deps, { name: fullName.slice(0, 120), rawSpec: version.trim(), version: version.trim(), versionBasis: "exact", ecosystem: "npm" }, truncated);
+  // Fail closed when SBOM components omit purl rather than assuming npm (S-2).
+  const nm = typeof name === "string" && name.trim() ? name.trim() : "unnamed-component";
+  const grp = typeof group === "string" && group.trim() ? `${group.trim()}/` : "";
+  const ver = typeof version === "string" && version.trim() ? version.trim() : "unversioned";
+  recordSkipped(skipped, dropped, `${grp}${nm}@${ver} (missing purl)`.slice(0, 80));
+}
+
+function walkCycloneDx(
+  items: unknown[],
+  deps: Map<string, PackageDep>,
+  skipped: string[],
+  dropped: { count: number },
+  truncated: { count: number },
+  depth: number,
+): void {
+  if (depth > MAX_COMPONENT_DEPTH) {
+    recordSkipped(skipped, dropped, `nested components exceeded depth ${MAX_COMPONENT_DEPTH}`);
+    return;
+  }
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const c = item as { name?: unknown; version?: unknown; purl?: unknown; group?: unknown; components?: unknown };
+    addComponentDep(deps, skipped, dropped, truncated, c.purl, c.name, c.version, c.group);
+    if (Array.isArray(c.components) && c.components.length > 0) {
+      walkCycloneDx(c.components, deps, skipped, dropped, truncated, depth + 1);
+    }
   }
 }
 
-function parseCycloneDx(parsed: Record<string, unknown>): ParsedManifestDeps {
+function parseCycloneDx(parsed: Record<string, unknown>, extraSkipped: string[] = []): ParsedManifestDeps {
   const components = Array.isArray(parsed.components) ? parsed.components : [];
+  const metaComp = (parsed.metadata as { component?: { components?: unknown } } | undefined)?.component;
+  const metaChildren = Array.isArray(metaComp?.components) ? metaComp.components : [];
   const deps = new Map<string, PackageDep>();
   const skippedNonSemver: string[] = [];
   const dropped = { count: 0 };
   const truncated = { count: 0 };
-  for (const item of components) {
-    if (!item || typeof item !== "object") continue;
-    const c = item as { name?: unknown; version?: unknown; purl?: unknown; group?: unknown };
-    addComponentDep(deps, skippedNonSemver, dropped, truncated, c.purl, c.name, c.version, c.group);
-  }
+  for (const s of extraSkipped) recordSkipped(skippedNonSemver, dropped, s);
+  walkCycloneDx([...metaChildren, ...components], deps, skippedNonSemver, dropped, truncated, 0);
   return { deps: Array.from(deps.values()), skippedNonSemver: finalizeSkipped(skippedNonSemver, dropped.count), manifestFormat: "cyclonedx", truncatedDepCount: truncated.count };
 }
 
-function parseSpdx(parsed: Record<string, unknown>): ParsedManifestDeps {
+function parseSpdx(parsed: Record<string, unknown>, extraSkipped: string[] = []): ParsedManifestDeps {
   const packages = Array.isArray(parsed.packages) ? parsed.packages : [];
   const deps = new Map<string, PackageDep>();
   const skippedNonSemver: string[] = [];
   const dropped = { count: 0 };
   const truncated = { count: 0 };
+  for (const s of extraSkipped) recordSkipped(skippedNonSemver, dropped, s);
   for (const item of packages) {
     if (!item || typeof item !== "object") continue;
     const pkg = item as { name?: unknown; versionInfo?: unknown; externalRefs?: Array<{ referenceType?: unknown; referenceLocator?: unknown }> };
@@ -120,47 +145,15 @@ function parseSpdx(parsed: Record<string, unknown>): ParsedManifestDeps {
   return { deps: Array.from(deps.values()), skippedNonSemver: finalizeSkipped(skippedNonSemver, dropped.count), manifestFormat: "spdx", truncatedDepCount: truncated.count };
 }
 
-function extractLockVersions(lock: Record<string, unknown>): { versions: Map<string, string>; nestedSkipped: number } {
-  const lockVersions = new Map<string, string>();
-  let nestedSkipped = 0;
-  const packages = lock.packages as Record<string, { version?: string }> | undefined;
-  const dependencies = lock.dependencies as Record<string, { version?: string }> | undefined;
-
-  if (packages && typeof packages === "object") {
-    for (const [p, meta] of Object.entries(packages)) {
-      if (p.startsWith("node_modules/") && typeof meta?.version === "string") {
-        const name = p.slice("node_modules/".length);
-        if (name.includes("node_modules/")) {
-          nestedSkipped += 1;
-        } else {
-          lockVersions.set(name, meta.version.trim());
-        }
-      }
-    }
-  }
-  if (dependencies && typeof dependencies === "object") {
-    for (const [name, meta] of Object.entries(dependencies)) {
-      if (typeof meta?.version === "string" && !lockVersions.has(name)) {
-        lockVersions.set(name, meta.version.trim());
-      }
-    }
-  }
-  return { versions: lockVersions, nestedSkipped };
-}
-
 function parseStandaloneLockfile(parsed: Record<string, unknown>): ParsedManifestDeps {
-  const { versions: lockVersions, nestedSkipped } = extractLockVersions(parsed);
+  const extracted = extractLockEntries(parsed);
   const deps = new Map<string, PackageDep>();
   const skippedNonSemver: string[] = [];
   const dropped = { count: 0 };
-  const truncated = { count: nestedSkipped };
-
-  for (const [name, version] of lockVersions.entries()) {
-    if (SEMVER_RE.test(version)) {
-      pushUnique(deps, { name: name.slice(0, 120), rawSpec: `lock:${version}`, version, versionBasis: "exact", ecosystem: "npm" }, truncated);
-    } else {
-      recordSkipped(skippedNonSemver, dropped, `${name}@${version}`);
-    }
+  const truncated = { count: 0 };
+  for (const s of extracted.skipped) recordSkipped(skippedNonSemver, dropped, s);
+  for (const entry of extracted.entries) {
+    pushUnique(deps, { name: entry.name, rawSpec: `lock:${entry.version}`, version: entry.version, versionBasis: "exact", ecosystem: "npm" }, truncated);
   }
   return {
     deps: Array.from(deps.values()),
@@ -173,6 +166,7 @@ function parseStandaloneLockfile(parsed: Record<string, unknown>): ParsedManifes
 export function parseDependencyArtifacts(
   manifestText: string,
   lockfileText?: string | null,
+  options?: { forcePackageJson?: boolean },
 ): ParsedManifestDeps {
   const trimmed = manifestText.trim();
   if (!trimmed) {
@@ -198,28 +192,41 @@ export function parseDependencyArtifacts(
     return { deps: [], skippedNonSemver: [], manifestFormat: "none", truncatedDepCount: 0 };
   }
 
-  if (parsed.bomFormat === "CycloneDX" && Array.isArray(parsed.components)) {
-    return parseCycloneDx(parsed);
-  }
-  if (typeof parsed.spdxVersion === "string" && Array.isArray(parsed.packages)) {
-    return parseSpdx(parsed);
-  }
-  if (typeof parsed.lockfileVersion === "number" && (parsed.packages || parsed.dependencies)) {
-    return parseStandaloneLockfile(parsed);
+  const hasPkgDepFields = Boolean(
+    (parsed.dependencies && typeof parsed.dependencies === "object" && !Array.isArray(parsed.dependencies)) ||
+    (parsed.optionalDependencies && typeof parsed.optionalDependencies === "object" && !Array.isArray(parsed.optionalDependencies)) ||
+    lockfileText?.trim(),
+  );
+  const polyglotWarn = hasPkgDepFields ? ["ambiguous polyglot manifest mixing SBOM and package.json/lockfile fields"] : [];
+  if (!options?.forcePackageJson) {
+    if (parsed.bomFormat === "CycloneDX" && Array.isArray(parsed.components)) return parseCycloneDx(parsed, polyglotWarn);
+    if (typeof parsed.spdxVersion === "string" && Array.isArray(parsed.packages)) return parseSpdx(parsed, polyglotWarn);
+    if (typeof parsed.lockfileVersion === "number" && (parsed.packages || parsed.dependencies)) return parseStandaloneLockfile(parsed);
   }
 
-  let lockVersions = new Map<string, string>();
-  let nestedLockSkipped = 0;
+  const deps = new Map<string, PackageDep>();
+  const skippedNonSemver: string[] = [];
+  const dropped = { count: 0 };
+  const truncated = { count: 0 };
+
+  let lockDirect = new Map<string, { name: string; version: string }>();
+  let lockSkippedAliases = new Set<string>();
   if (lockfileText?.trim()) {
     try {
       const lockObj = JSON.parse(lockfileText) as Record<string, unknown>;
       if (lockObj && typeof lockObj === "object") {
-        const extracted = extractLockVersions(lockObj);
-        lockVersions = extracted.versions;
-        nestedLockSkipped = extracted.nestedSkipped;
+        const extracted = extractLockEntries(lockObj);
+        lockDirect = extracted.directByAlias;
+        lockSkippedAliases = extracted.skippedAliases;
+        for (const s of extracted.skipped) recordSkipped(skippedNonSemver, dropped, s);
+        for (const entry of extracted.entries) {
+          pushUnique(deps, { name: entry.name, rawSpec: `lock:${entry.version}`, version: entry.version, versionBasis: "exact", ecosystem: "npm" }, truncated);
+        }
+      } else {
+        recordSkipped(skippedNonSemver, dropped, "package-lock.json (malformed JSON)");
       }
     } catch {
-      // Ignore malformed lockfile; fall back to package.json specs.
+      recordSkipped(skippedNonSemver, dropped, "package-lock.json (malformed JSON)");
     }
   }
 
@@ -233,13 +240,11 @@ export function parseDependencyArtifacts(
     }
   }
 
-  const deps: PackageDep[] = [];
-  const skippedNonSemver: string[] = [];
-  const dropped = { count: 0 };
   for (const [name, rawSpec] of Object.entries(merged)) {
-    const locked = lockVersions.get(name);
-    if (locked && SEMVER_RE.test(locked)) {
-      deps.push({ name, rawSpec, version: locked, versionBasis: "exact", ecosystem: "npm" });
+    if (lockSkippedAliases.has(name)) continue;
+    const locked = lockDirect.get(name);
+    if (locked) {
+      pushUnique(deps, { name: locked.name, rawSpec, version: locked.version, versionBasis: "exact", ecosystem: "npm" }, truncated);
       continue;
     }
     if (!rawSpec || NON_REGISTRY_SPEC_RE.test(rawSpec)) {
@@ -248,23 +253,22 @@ export function parseDependencyArtifacts(
     }
     const exactMatch = rawSpec.match(/^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/);
     if (exactMatch) {
-      deps.push({ name, rawSpec, version: exactMatch[1], versionBasis: "exact", ecosystem: "npm" });
+      pushUnique(deps, { name, rawSpec, version: exactMatch[1], versionBasis: "exact", ecosystem: "npm" }, truncated);
       continue;
     }
     const rangeMatch = rawSpec.match(/^[~^]\s*(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/);
     if (rangeMatch) {
-      deps.push({ name, rawSpec, version: rangeMatch[1], versionBasis: "declared_range_floor", ecosystem: "npm" });
+      pushUnique(deps, { name, rawSpec, version: rangeMatch[1], versionBasis: "declared_range_floor", ecosystem: "npm" }, truncated);
     } else {
       recordSkipped(skippedNonSemver, dropped, `${name}@${rawSpec}`);
     }
   }
 
-  const truncatedDepCount = Math.max(0, deps.length - MAX_PARSED_DEPS) + nestedLockSkipped;
   return {
-    deps: deps.slice(0, MAX_PARSED_DEPS),
+    deps: Array.from(deps.values()),
     skippedNonSemver: finalizeSkipped(skippedNonSemver, dropped.count),
     manifestFormat: "package-json",
-    truncatedDepCount,
+    truncatedDepCount: truncated.count,
   };
 }
 
@@ -274,19 +278,19 @@ export function describeIncompleteScan(params: {
   skippedNonSemver: string[];
   truncatedDepCount: number;
   osvIncompleteReason: string | null;
+  lockfileLoadError?: string | null;
 }): string | null {
   const reasons: string[] = [];
   if (params.rawManifestProvided && params.manifestFormat === "none") {
     reasons.push("manifest could not be parsed as CycloneDX, SPDX, package-lock.json, or package.json");
   }
+  if (params.lockfileLoadError) reasons.push(params.lockfileLoadError);
   if (params.skippedNonSemver.length > 0) {
-    reasons.push(`${params.skippedNonSemver.length} unsupported or non-semver dependency entry(s) skipped`);
+    reasons.push(`${params.skippedNonSemver.length} unsupported, purl-less, or non-registry dependency entry(s) skipped`);
   }
   if (params.truncatedDepCount > 0) {
-    reasons.push(`${params.truncatedDepCount} dependency/nested-lockfile entry(s) exceeded scan cap`);
+    reasons.push(`${params.truncatedDepCount} dependency entry(s) exceeded scan cap`);
   }
-  if (params.osvIncompleteReason) {
-    reasons.push(params.osvIncompleteReason);
-  }
+  if (params.osvIncompleteReason) reasons.push(params.osvIncompleteReason);
   return reasons.length > 0 ? reasons.join("; ") : null;
 }

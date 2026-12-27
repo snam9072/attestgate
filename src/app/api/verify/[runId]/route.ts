@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { readBoundedBody } from "@/core/http-body";
 import { verifyLedgerChain, verifyRowsAgainstLedger } from "@/core/ledger";
 import { checkRateLimit } from "@/core/rate-limit";
 import { MAX_PAYLOAD_BYTES } from "@/core/sanitize";
@@ -57,15 +58,11 @@ export async function POST(
     );
   }
   const { runId } = await context.params;
-  const cl = req.headers.get("content-length");
-  if (cl && Number(cl) > MAX_PAYLOAD_BYTES) {
+  const raw = await readBoundedBody(req, MAX_PAYLOAD_BYTES);
+  if (raw === null) {
     return NextResponse.json({ error: "PAYLOAD_TOO_LARGE", message: "Request body exceeds 512 KB cap." }, { status: 413 });
   }
   try {
-    const raw = await req.text();
-    if (Buffer.byteLength(raw, "utf8") > MAX_PAYLOAD_BYTES) {
-      return NextResponse.json({ error: "PAYLOAD_TOO_LARGE", message: "Request body exceeds 512 KB cap." }, { status: 413 });
-    }
     const body = JSON.parse(raw) as {
       ledger?: LedgerEvent[];
       rows?: Array<{ id: string; verdict: string; reasonCode: string }>;

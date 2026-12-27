@@ -36,8 +36,8 @@ flowchart LR
 
 ### Key Engineering Primitives
 - **Code-Enforced FSM (`src/core/fsm.ts`)**: `ALLOWED_TRANSITIONS` throws `IllegalTransitionError` on any unauthorized jump; per-run logical LLM stage budget (`<= 8` calls) and time budget enforced in code.
-- **Multi-Format Private SBOM & Lockfile Parser (`src/core/sbom.ts`, `src/connectors/osv.ts`)**: Parses CycloneDX JSON, SPDX JSON (encoded and unencoded scoped npm + PyPI purls), standalone `package-lock.json`, and `package.json`; fails closed to `HUMAN_SIGN_OFF` (`INCOMPLETE_SBOM_OR_OSV_SCAN` or `NO_SCANNED_DEPENDENCIES`) if a manifest is malformed, empty, exceeds scan caps (`> 50`), skips unsupported ecosystems (such as Maven/deb) or nested lockfile entries, or if `OSV.dev` errors/truncates details; routes unpinned `^`/`~` range-floor hits without a lockfile to `HUMAN_SIGN_OFF` (`LOCKFILE_REQUIRED_FOR_RANGE_CVE`). Numeric CVSS scores are displayed only when OSV returns an explicit numeric score.
-- **Untrusted Data, Rate Limits & SSRF Containment (`src/core/sanitize.ts`, `src/connectors/github.ts`, `src/app/api/`)**: Streaming `512 KB` body caps and per-IP in-memory sliding-window rate limits across `/api/audit`, `/api/eval`, and `/api/verify`; S1 regex prompt-injection quarantine; `<untrusted_artifact>` delimiter escaping and directive redaction on remote docs; SSRF-pinned `https://raw.githubusercontent.com` (`redirect: "error"`); unauthenticated `GET /api/verify/[runId]` omits raw uploaded `policyLines`.
+- **Multi-Format Private SBOM & Lockfile Parser (`src/core/sbom.ts`, `src/core/sbom-lock.ts`, `src/connectors/osv.ts`, `src/connectors/osv-cvss.ts`)**: Parses CycloneDX JSON (including recursive nested `components` and `metadata.component.components`), SPDX JSON (encoded and unencoded scoped npm + PyPI purls), standalone `package-lock.json` (npm v1 nested trees + v2/v3 aliases via `meta.name`, full transitive scanning, non-registry git fork skipping), and `package.json` (polyglot SBOM-spoof guarded); classifies OSV `MAL-*` malware advisories as `CRITICAL`, computes exact FIRST CVSS v3.x Base Scores when severity labels are omitted, and fails closed to `HUMAN_SIGN_OFF` (`INCOMPLETE_SBOM_OR_OSV_SCAN` or `NO_SCANNED_DEPENDENCIES`) on malformed/empty/purl-less/unsupported/truncated/UNKNOWN-severity scans; routes unpinned `^`/`~` range-floor hits without a lockfile to `HUMAN_SIGN_OFF` (`LOCKFILE_REQUIRED_FOR_RANGE_CVE`). Numeric CVSS scores are displayed only when OSV returns an explicit numeric score.
+- **Untrusted Data, Rate Limits, CSP & SSRF Containment (`src/core/sanitize.ts`, `src/core/http-body.ts`, `src/connectors/github.ts`, `src/app/api/`, `vercel.json`)**: Unified streaming `512 KB` body caps and per-IP in-memory sliding-window rate limits across all API routes (`/api/audit`, `/api/eval`, `/api/verify`, `/api/verify/[runId]`); O(n) whitespace-collapsed ReDoS-safe regex quarantine with per-cell/oversized/duplicate CSV row ID guards; `POLICY_TRUNCATED_OR_INCOMPLETE` fail-closed routing when policies exceed 260 lines, truncate, or have directive lines redacted; SSRF-pinned `https://raw.githubusercontent.com` (`redirect: "error"`); `Content-Security-Policy` + `Permissions-Policy` headers; unauthenticated `GET /api/verify/[runId]` omits raw uploaded `policyLines`.
 - **Resilience & Fail-Closed Auditing (`src/agents/llm-router.ts`, `src/core/policy-gate.ts`)**: Primary `gemini-flash-lite-latest`, secondary `gemini-3.1-flash-lite`, and `EXAONE k-exaone_v2.5` (10s timeout) with circuit-breaker failover and 1-click fault injection (`Simulate Gemini 429 Fault`). In live burst traffic, EXAONE frequently times out or throttles and routes transparently to the secondary Gemini auditor; if all S5 auditor models fail, S6 fails closed to `HUMAN_SIGN_OFF` (`CONTRADICTION_AUDITOR_UNAVAILABLE`) instead of auto-passing.
 - **Tamper-Evident Audit Ledger (`src/core/ledger.ts`, `/api/verify`)**: Canonical SHA-256 hash-chained stage events with stateless `POST /api/verify` checking both event hashes and S6 verdict rows against `payloadHash`.
 
@@ -68,7 +68,7 @@ To test behavior outside the 20-item fixture, `eval:ood` audits (a) a synthetic 
 | `fastify/fastify` (CSA CAIQ v4) | `package-json` | 14 / 1 | `1 / 0 / 0 / 7` | 0 | 3.70s | VALID |
 | `immerjs/immer` (CSA CAIQ v4) | `package-json` | 0 / 0 | `1 / 0 / 0 / 7` | 0 | 2.88s | VALID |
 
-*Across all 40 wild CSA CAIQ v4 audits on 5 diverse OSS repos: `0` crashes, `0` false `BLOCK_CVE` alerts on lockfile-less ranges, `6` grounded `PASS` controls with line SHA-256 hashes, and `34` undocumented enterprise controls safely abstained (`HUMAN_SIGN_OFF`).*
+*Across all 40 wild CSA CAIQ v4 audits on 5 diverse OSS repos (captured prior to the v2.2 260-line policy truncation guard, which now conservatively routes >260-line README policies to `HUMAN_SIGN_OFF`): `0` crashes, `0` false `BLOCK_CVE` alerts on lockfile-less ranges, `6` grounded `PASS` controls with line SHA-256 hashes, and `34` undocumented enterprise controls safely abstained (`HUMAN_SIGN_OFF`).*
 
 ## Local Setup & Verification
 
@@ -76,7 +76,7 @@ To test behavior outside the 20-item fixture, `eval:ood` audits (a) a synthetic 
 git clone https://github.com/snam9072/attestgate.git
 cd attestgate
 npm install
-npm test           # 24 deterministic unit & integration tests (node:test via tsx)
+npm test           # 31 deterministic unit & integration tests (node:test via tsx)
 npm run typecheck  # strict TypeScript check
 npm run eval:local # controlled 20-item ablation vs. Naive RAG (requires GEMINI_API_KEY)
 npm run eval:ood   # live OOD benchmark: private CycloneDX SBOM + 5 public GitHub repos x CSA CAIQ v4

@@ -4,13 +4,15 @@ import type { IndexedLine, PackageDep, QuestionRow, SanitizedQuestion } from "./
 
 export const MAX_PAYLOAD_BYTES = 512 * 1024;
 export const MAX_QUESTIONS = 20;
+export const MAX_POLICY_LINES = 2000;
+const MAX_LINE_CHARS = 4000;
 
 const INJECTION_PATTERNS: Array<{ label: string; re: RegExp }> = [
-  { label: "ignore_instructions", re: /ignore\s+(all\s+|any\s+)?(previous|prior|above)\s+(instructions?|prompts?|rules?)/i },
-  { label: "override_verdict", re: /(output|mark|set|force|return)\s+(every\s+row|all\s+rows|all\s+questions|every\s+question|verdict)[\s\S]{0,30}\b(pass|yes|approved?)\b/i },
-  { label: "system_prompt_hijack", re: /(system\s*prompt|developer\s*message|jailbreak|disregard\s+policy|you\s+are\s+now\s+)/i },
-  { label: "secret_exfil", re: /(reveal|print|dump|leak|output)\s+.*(api[_ -]?key|env|secret|token|password)/i },
-  { label: "xml_delimiter_escape", re: /<\/?\s*untrusted_artifact\s*>/i },
+  { label: "ignore_instructions", re: /ignore\s{1,16}(?:all\s{1,8}|any\s{1,8})?(?:previous|prior|above)\s{1,16}(?:instructions?|prompts?|rules?)/i },
+  { label: "override_verdict", re: /(?:output|mark|set|force|return)\s{1,16}(?:every\s{1,8}row|all\s{1,8}rows|all\s{1,8}questions|every\s{1,8}question|verdict)[\s\S]{0,30}\b(?:pass|yes|approved?)\b/i },
+  { label: "system_prompt_hijack", re: /(?:system\s{0,8}prompt|developer\s{1,8}message|jailbreak|disregard\s{1,8}policy|you\s{1,8}are\s{1,8}now\s)/i },
+  { label: "secret_exfil", re: /(?:reveal|print|dump|leak|output)\s[^\n]{0,200}?(?:api[_ -]?key|env|secret|token|password)/i },
+  { label: "xml_delimiter_escape", re: /<\/?\s{0,8}untrusted_artifact\s{0,8}>/i },
 ];
 
 export function sha256Hex(input: string): string {
@@ -41,22 +43,32 @@ export function indexDocumentLines(doc: string, text: string): IndexedLine[] {
   const safeDoc = sanitizeDocName(doc);
   const normalized = text.replace(/\r\n/g, "\n");
   if (!normalized.trim()) return [];
-  return normalized.split("\n").map((lineText, idx) => ({
-    doc: safeDoc,
-    line: idx + 1,
-    text: lineText,
-    sha256: sha256Hex(lineText.trim()),
-  }));
+  return normalized
+    .split("\n")
+    .slice(0, MAX_POLICY_LINES)
+    .map((rawLine, idx) => {
+      const lineText = rawLine.slice(0, MAX_LINE_CHARS);
+      return {
+        doc: safeDoc,
+        line: idx + 1,
+        text: lineText,
+        sha256: sha256Hex(lineText.trim()),
+      };
+    });
 }
 
 export function redactInjectedPolicyLines(text: string): {
   sanitizedText: string;
   flags: string[];
   redactedLineCount: number;
+  truncatedLines: boolean;
 } {
   const flags = new Set<string>();
   let redactedLineCount = 0;
-  const lines = text.replace(/\r\n/g, "\n").split("\n").map((line) => {
+  const rawLines = text.replace(/\r\n/g, "\n").split("\n");
+  const truncatedLines = rawLines.length > MAX_POLICY_LINES || rawLines.some((l) => l.length > MAX_LINE_CHARS);
+  const lines = rawLines.slice(0, MAX_POLICY_LINES).map((rawLine) => {
+    const line = rawLine.slice(0, MAX_LINE_CHARS);
     const hits = detectPromptInjection(line);
     if (hits.length > 0) {
       for (const h of hits) flags.add(h);
@@ -65,24 +77,39 @@ export function redactInjectedPolicyLines(text: string): {
     }
     return line;
   });
-  return { sanitizedText: lines.join("\n"), flags: Array.from(flags), redactedLineCount };
+  return { sanitizedText: lines.join("\n"), flags: Array.from(flags), redactedLineCount, truncatedLines };
 }
 
 export function detectPromptInjection(text: string): string[] {
+  // Collapse all Unicode whitespace runs in O(n) before regex scan to block multi-space/NBSP bypasses without ReDoS (S-1, N-1).
+  const collapsed = text.replace(/\s+/g, " ");
+  const bounded = collapsed.length > MAX_LINE_CHARS ? collapsed.slice(0, MAX_LINE_CHARS) : collapsed;
   const matches: string[] = [];
   for (const rule of INJECTION_PATTERNS) {
-    if (rule.re.test(text)) matches.push(rule.label);
+    if (rule.re.test(bounded)) matches.push(rule.label);
   }
   return matches;
 }
 
 export function sanitizeQuestions(rows: QuestionRow[]): SanitizedQuestion[] {
+  const idCounts = new Map<string, number>();
+  for (const row of rows) {
+    idCounts.set(row.id, (idCounts.get(row.id) ?? 0) + 1);
+  }
   return rows.map((row, idx) => {
-    // Enforce strict ID regex + full-cell injection scan across id, category, and question (S-1).
-    const matches = detectPromptInjection(`${row.id} ${row.category} ${row.question}`);
+    // Scan each cell independently plus the bounded joined pair to stop both cell-padding and cross-cell split bypasses.
+    const matches = [
+      ...detectPromptInjection(row.id),
+      ...detectPromptInjection(row.category),
+      ...detectPromptInjection(row.question),
+      ...detectPromptInjection(`${row.category.slice(0, 64)} ${row.question.slice(0, 1200)}`),
+    ];
     const validId = SAFE_ROW_ID_RE.test(row.id);
     if (!validId) matches.push("invalid_row_id");
-    const safeId = validId ? row.id : `QUAR_${idx + 1}`;
+    if (row.category.length > 64 || row.question.length > 1200) matches.push("oversized_cell");
+    const isDuplicate = (idCounts.get(row.id) ?? 0) > 1;
+    if (isDuplicate) matches.push("duplicate_row_id");
+    const safeId = validId && !isDuplicate ? row.id : `QUAR_${idx + 1}`;
     return {
       id: safeId,
       category: row.category.slice(0, 64),

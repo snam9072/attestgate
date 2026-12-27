@@ -8,7 +8,7 @@
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/fsm-and-ledger.test.ts tests/gate-and-sanitize.test.ts tests/eval-and-failover.test.ts tests/sbom-and-ood.test.ts",
+    "test": "tsx --test tests/fsm-and-ledger.test.ts tests/gate-and-sanitize.test.ts tests/eval-and-failover.test.ts tests/sbom-and-ood.test.ts tests/security-hardening.test.ts",
     "eval:local": "tsx src/eval/cli.ts",
     "eval:ood": "tsx src/eval/ood-cli.ts"
   },

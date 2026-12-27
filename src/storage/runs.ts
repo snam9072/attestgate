@@ -3,7 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import type { AuditRunResult } from "@/core/types";
 
-const MAX_MEMORY_RUNS = 50;
+const MAX_MEMORY_RUNS = 20;
 const memoryStore = new Map<string, AuditRunResult>();
 const TMP_DIR = path.join(os.tmpdir(), "attestgate-runs");
 

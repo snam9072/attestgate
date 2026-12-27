@@ -1,4 +1,5 @@
 import type { OsvFinding, PackageDep } from "@/core/types";
+import { severityFromCvss3Vectors } from "./osv-cvss";
 
 const OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch";
 const OSV_VULN_URL = "https://api.osv.dev/v1/vulns";
@@ -33,21 +34,6 @@ function parseCvssNumeric(sevList?: Array<{ type?: string; score?: string }>): n
     if (!Number.isNaN(num) && num >= 0 && num <= 10) return num;
   }
   return null;
-}
-
-function inferVectorSeverity(sevList?: Array<{ type?: string; score?: string }>): OsvFinding["severity"] {
-  if (!Array.isArray(sevList)) return "UNKNOWN";
-  for (const item of sevList) {
-    const score = item.score?.trim() ?? "";
-    if (!score.startsWith("CVSS:3")) continue;
-    const highImpact = /C:H|I:H|A:H/.test(score);
-    const netLow = /AV:N/.test(score) && /AC:L/.test(score) && /PR:N/.test(score);
-    if (netLow && /C:H.*I:H.*A:H/.test(score)) return "CRITICAL";
-    if (netLow && highImpact) return "HIGH";
-    if (highImpact) return "MODERATE";
-    return "LOW";
-  }
-  return "UNKNOWN";
 }
 
 export async function queryOsvPackages(
@@ -108,26 +94,30 @@ export async function queryOsvPackages(
     );
 
     const failedDetails = details.filter((d) => d === null).length;
+    let unknownSeverityCount = 0;
     const findings: OsvFinding[] = [];
     uniqueIds.forEach((id, idx) => {
       const detail = details[idx];
       const linkedDeps = idToDeps.get(id) ?? [];
+      const aliases = detail?.aliases ?? [id];
+      const isMalware = id.startsWith("MAL-") || aliases.some((a) => a.startsWith("MAL-"));
       const cvssScore = parseCvssNumeric(detail?.severity);
-      let severity = normalizeSeverity(detail?.database_specific?.severity);
+      let severity = isMalware ? "CRITICAL" : normalizeSeverity(detail?.database_specific?.severity);
       if (severity === "UNKNOWN" && cvssScore !== null) {
         severity = cvssScore >= 9 ? "CRITICAL" : cvssScore >= 7 ? "HIGH" : cvssScore >= 4 ? "MODERATE" : "LOW";
       }
       if (severity === "UNKNOWN") {
-        severity = inferVectorSeverity(detail?.severity);
+        severity = severityFromCvss3Vectors(detail?.severity);
       }
+      if (severity === "UNKNOWN") unknownSeverityCount += 1;
       for (const dep of linkedDeps) {
         findings.push({
           packageName: dep.name,
           version: dep.version,
           versionBasis: dep.versionBasis,
           ecosystem: dep.ecosystem ?? "npm",
-          advisoryId: detail?.aliases?.find((a) => a.startsWith("CVE-")) ?? id,
-          aliases: detail?.aliases ?? [id],
+          advisoryId: aliases.find((a) => a.startsWith("CVE-")) ?? id,
+          aliases,
           severity,
           cvssScore,
           summary: (detail?.summary ?? `Known advisory ${id}`).slice(0, 220),
@@ -140,6 +130,7 @@ export async function queryOsvPackages(
     const reasons: string[] = [];
     if (truncatedAdvisories > 0) reasons.push(`${truncatedAdvisories} OSV advisory detail(s) exceeded ${MAX_DETAIL_FETCHES}-item cap`);
     if (failedDetails > 0) reasons.push(`${failedDetails} OSV advisory detail lookup(s) failed`);
+    if (unknownSeverityCount > 0) reasons.push(`${unknownSeverityCount} OSV advisory(s) had UNKNOWN severity`);
     return { findings, error: null, incompleteReason: reasons.length > 0 ? reasons.join("; ") : null };
   } catch (err) {
     const msg = err instanceof Error ? err.message.slice(0, 120) : "OSV query failed";

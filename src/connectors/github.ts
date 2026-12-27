@@ -16,6 +16,8 @@ export interface GithubRepoArtifacts {
   repo: string;
   packageJsonText: string;
   packageLockText: string | null;
+  lockfileLoadError: string | null;
+  policyTruncatedReason: string | null;
   policyName: string;
   policyText: string;
   fetchedFiles: string[];
@@ -105,12 +107,20 @@ export async function fetchGithubArtifacts(
   const repo = validateGithubRepoSlug(rawRepo);
   const fetchedFiles: string[] = [];
 
-  const [pkgText, pkgLockText, secRoot, secDotGithub, readme] = await Promise.all([
+  const fetchOptional = async (filePath: string): Promise<{ text: string | null; error: string | null }> => {
+    try {
+      return { text: await fetchRawFile(repo, filePath, fetchFn), error: null };
+    } catch (err) {
+      return { text: null, error: err instanceof Error ? err.message : `Failed to fetch ${filePath}` };
+    }
+  };
+
+  const [pkgText, pkgLockRes, secRootRes, secDotRes, readmeRes] = await Promise.all([
     fetchRawFile(repo, "package.json", fetchFn),
-    fetchRawFile(repo, "package-lock.json", fetchFn).catch(() => null),
-    fetchRawFile(repo, "SECURITY.md", fetchFn).catch(() => null),
-    fetchRawFile(repo, ".github/SECURITY.md", fetchFn).catch(() => null),
-    fetchRawFile(repo, "README.md", fetchFn).catch(() => null),
+    fetchOptional("package-lock.json"),
+    fetchOptional("SECURITY.md"),
+    fetchOptional(".github/SECURITY.md"),
+    fetchOptional("README.md"),
   ]);
 
   if (!pkgText) {
@@ -121,22 +131,32 @@ export async function fetchGithubArtifacts(
     );
   }
   fetchedFiles.push("package.json");
+  const pkgLockText = pkgLockRes.text;
   if (pkgLockText) fetchedFiles.push("package-lock.json");
 
   const policyParts: string[] = [];
+  const policyWarnings: string[] = [];
   let policyName = `${repo}:README.md`;
-  if (secRoot) {
+  if (secRootRes.error) policyWarnings.push(secRootRes.error);
+  if (secRootRes.text) {
     fetchedFiles.push("SECURITY.md");
     policyName = `${repo}:SECURITY.md`;
-    policyParts.push(`# SECURITY.md (${repo})\n${secRoot.slice(0, 18_000)}`);
-  } else if (secDotGithub) {
+    if (secRootRes.text.length > 18_000) policyWarnings.push("SECURITY.md exceeded 18 KB cap");
+    policyParts.push(`# SECURITY.md (${repo})\n${secRootRes.text.slice(0, 18_000)}`);
+  } else if (secDotRes.text) {
     fetchedFiles.push(".github/SECURITY.md");
     policyName = `${repo}:.github/SECURITY.md`;
-    policyParts.push(`# .github/SECURITY.md (${repo})\n${secDotGithub.slice(0, 18_000)}`);
+    if (secDotRes.text.length > 18_000) policyWarnings.push(".github/SECURITY.md exceeded 18 KB cap");
+    policyParts.push(`# .github/SECURITY.md (${repo})\n${secDotRes.text.slice(0, 18_000)}`);
+  } else if (secDotRes.error) {
+    policyWarnings.push(secDotRes.error);
   }
-  if (readme) {
+  if (readmeRes.text) {
     fetchedFiles.push("README.md");
-    policyParts.push(`# README.md (${repo})\n${readme.slice(0, 12_000)}`);
+    if (readmeRes.text.length > 12_000) policyWarnings.push("README.md exceeded 12 KB cap");
+    policyParts.push(`# README.md (${repo})\n${readmeRes.text.slice(0, 12_000)}`);
+  } else if (readmeRes.error) {
+    policyWarnings.push(readmeRes.error);
   }
 
   const policyText =
@@ -147,6 +167,8 @@ export async function fetchGithubArtifacts(
     repo,
     packageJsonText: pkgText,
     packageLockText: pkgLockText,
+    lockfileLoadError: pkgLockRes.error,
+    policyTruncatedReason: policyWarnings.length > 0 ? policyWarnings.join("; ") : null,
     policyName,
     policyText,
     fetchedFiles,

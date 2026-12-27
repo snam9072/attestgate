@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { fetchGithubArtifacts } from "@/connectors/github";
 import { queryOsvPackages } from "@/connectors/osv";
-import { runGroundedAnswerer } from "@/agents/grounded-answerer";
+import { MAX_PROMPT_POLICY_LINES, runGroundedAnswerer } from "@/agents/grounded-answerer";
 import { runContradictionAuditor } from "@/agents/contradiction-auditor";
 import { fetchNaiveAnswers, scoreNaiveAgainstFsm } from "@/agents/naive-baseline";
 import type { LlmKeys } from "@/agents/llm-router";
@@ -88,9 +88,12 @@ export async function runAuditOrchestrator(params: {
 
   // S2: Evidence Harvest (Live GitHub + OSV.dev + F2 remote artifact injection scan)
   fsm.transition("S2_EVIDENCE_HARVEST", githubRepo ? `github:${githubRepo}` : "local+osv");
+  let lockfileLoadError: string | null = null;
+  let ghPolicyTruncatedReason: string | null = null;
   if (githubRepo) {
     const gh = await fetchGithubArtifacts(githubRepo, fetchFn);
     policyName = gh.policyName; policyText = gh.policyText; packageJsonText = gh.packageJsonText; packageLockText = gh.packageLockText;
+    lockfileLoadError = gh.lockfileLoadError; ghPolicyTruncatedReason = gh.policyTruncatedReason;
     sourceLabel = `GitHub Live: ${gh.repo}`;
     emit("GITHUB_CONNECTOR", `Fetched ${gh.fetchedFiles.join(", ")} from ${gh.repo}`);
   }
@@ -98,11 +101,21 @@ export async function runAuditOrchestrator(params: {
   const policyRedaction = redactInjectedPolicyLines(policyText);
   policyText = policyRedaction.sanitizedText;
   const policyLines = indexDocumentLines(policyName, policyText);
-  const { deps: packagesScanned, skippedNonSemver, manifestFormat, truncatedDepCount } = parseDependencyArtifacts(packageJsonText, packageLockText);
+  const policyTruncatedReason = [
+    policyRedaction.truncatedLines ? "policy exceeded line-count or line-length safety cap" : null,
+    policyRedaction.redactedLineCount > 0 ? `${policyRedaction.redactedLineCount} policy line(s) redacted by directive guard` : null,
+    policyLines.length > MAX_PROMPT_POLICY_LINES ? `policy has ${policyLines.length} lines (LLM prompt window caps at ${MAX_PROMPT_POLICY_LINES})` : null,
+    ghPolicyTruncatedReason,
+  ].filter(Boolean).join("; ") || null;
+  const { deps: packagesScanned, skippedNonSemver, manifestFormat, truncatedDepCount } = parseDependencyArtifacts(
+    packageJsonText,
+    packageLockText,
+    { forcePackageJson: Boolean(githubRepo) },
+  );
   const osvRes = await queryOsvPackages(packagesScanned, fetchFn);
   const sbomScanIncompleteReason = describeIncompleteScan({
     rawManifestProvided: Boolean(packageJsonText.trim() || packageLockText?.trim()),
-    manifestFormat, skippedNonSemver, truncatedDepCount, osvIncompleteReason: osvRes.incompleteReason,
+    manifestFormat, skippedNonSemver, truncatedDepCount, osvIncompleteReason: osvRes.incompleteReason, lockfileLoadError,
   });
 
   if (policyRedaction.redactedLineCount > 0) {
@@ -222,6 +235,7 @@ export async function runAuditOrchestrator(params: {
     contradictionAuditFailedReason: contraOutput.auditFailed
       ? (contraOutput.failureReason ?? "Contradiction auditor unavailable")
       : null,
+    policyTruncatedReason,
   });
   ledger.append({
     state: fsm.state,

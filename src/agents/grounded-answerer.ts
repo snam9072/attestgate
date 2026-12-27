@@ -3,13 +3,15 @@ import { escapeUntrustedArtifact } from "@/core/sanitize";
 import { GroundedDraftSchema, type GroundedDraft, type IndexedLine, type SanitizedQuestion } from "@/core/types";
 import { callGeminiWithFailover, type LlmKeys } from "./llm-router";
 
+export const MAX_PROMPT_POLICY_LINES = 260;
+
 const BatchResponseSchema = z.object({
   drafts: z.array(GroundedDraftSchema),
 });
 
 function buildAnswerPrompt(indexedLines: IndexedLine[], batch: SanitizedQuestion[]): string {
   const numberedPolicy = indexedLines
-    .slice(0, 260)
+    .slice(0, MAX_PROMPT_POLICY_LINES)
     .map((l) => `[${escapeUntrustedArtifact(l.doc)}:${l.line}] ${escapeUntrustedArtifact(l.text)}`)
     .join("\n");
 
@@ -78,11 +80,11 @@ export async function runGroundedAnswerer(params: {
         keys: params.keys,
         fetchFn: params.fetchFn,
       });
-      return { idx, res };
+      return { idx, allowedIds: new Set(batch.map((q) => q.id)), res };
     }),
   );
 
-  for (const { idx, res } of results) {
+  for (const { idx, allowedIds, res } of results) {
     if (res.modelUsed !== "none") modelsUsed.add(res.modelUsed);
     if (res.failoverTriggered) {
       failoverEvents.push({
@@ -92,6 +94,7 @@ export async function runGroundedAnswerer(params: {
       });
     }
     for (const draft of res.data?.drafts ?? []) {
+      if (!allowedIds.has(draft.id)) continue;
       drafts.set(draft.id, { draft, modelUsed: res.modelUsed });
     }
   }

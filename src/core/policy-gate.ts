@@ -100,10 +100,11 @@ export function evaluatePolicyGate(params: {
   sbomScanIncompleteReason?: string | null;
   scannedPackageCount?: number;
   contradictionAuditFailedReason?: string | null;
+  policyTruncatedReason?: string | null;
 }): { rows: AuditedRowResult[]; verifiedContradictions: ContradictionEdge[] } {
   const {
     questions, drafts, indexedLines, osvFindings, contradictions,
-    sbomScanIncompleteReason = null, scannedPackageCount, contradictionAuditFailedReason = null,
+    sbomScanIncompleteReason = null, scannedPackageCount, contradictionAuditFailedReason = null, policyTruncatedReason = null,
   } = params;
 
   // Pre-verify citations for every drafted row so S6 can deterministically validate S5 contradiction edges (F3).
@@ -271,6 +272,14 @@ export function evaluatePolicyGate(params: {
         id: q.id, category: q.category, question: q.question, verdict: "HUMAN_SIGN_OFF",
         reasonCode: "CONTRADICTION_AUDITOR_UNAVAILABLE",
         explanation: `Cannot auto-pass because cross-row contradiction audit failed (${contradictionAuditFailedReason}); routed to human sign-off.`,
+        proposedAnswer: draft.proposedAnswer, citations: verifiedCitations, linkedCves: [], contradictionPeers: [], modelUsed,
+      };
+    }
+    if (policyTruncatedReason) {
+      return {
+        id: q.id, category: q.category, question: q.question, verdict: "HUMAN_SIGN_OFF",
+        reasonCode: "POLICY_TRUNCATED_OR_INCOMPLETE",
+        explanation: `Cannot auto-pass because policy text was truncated or incomplete (${policyTruncatedReason}); requires human review.`,
         proposedAnswer: draft.proposedAnswer, citations: verifiedCitations, linkedCves: [], contradictionPeers: [], modelUsed,
       };
     }
